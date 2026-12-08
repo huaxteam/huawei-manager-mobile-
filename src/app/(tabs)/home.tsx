@@ -1,0 +1,270 @@
+import React, { useState } from 'react';
+import { ScrollView, RefreshControl, Platform, StatusBar } from 'react-native';
+import { useRouter } from 'expo-router';
+import { useTheme } from '@/theme';
+import {
+  ToastHelper,
+  WebViewLogin,
+  BandSelectionModal,
+  MonthlySettingsModal,
+  MeshGradientBackground,
+  AnimatedScreen,
+  RefreshIndicator,
+  SignalPointingModal,
+  } from '@/components';
+import {
+  QuickActionsCard,
+  ConnectionStatusCard,
+  SignalInfoCard,
+  TrafficStatsCard,
+  ConnectionStatusSkeleton,
+  QuickActionsSkeleton,
+  TrafficStatsSkeleton,
+  SignalInfoSkeleton,
+  homeStyles as styles,
+  DiagnosisResultModal,
+  SpeedTestModal,
+  NoSignalModal,
+} from '@/components/home';
+import { useAuthStore } from '@/stores/auth.store';
+import { useModemStore } from '@/stores/modem.store';
+import { useThemeStore } from '@/stores/theme.store';
+import { DurationUnits } from '@/utils/helpers';
+import { useTranslation } from '@/i18n';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+
+import { useHomeAuth } from '@/hooks/home/useHomeAuth';
+import { useHomeData } from '@/hooks/home/useHomeData';
+import { useHomeActions } from '@/hooks/home/useHomeActions';
+
+export default function HomeScreen() {
+  const router = useRouter();
+  const { isDark } = useTheme();
+  const usageCardStyle = useThemeStore((s) => s.usageCardStyle);
+  const setUsageCardStyle = useThemeStore((s) => s.setUsageCardStyle);
+  const themeMode = useThemeStore((s) => s.themeMode);
+  const setThemeMode = useThemeStore((s) => s.setThemeMode);
+  const signalBubbleEnabled = useThemeStore((s) => s.signalBubbleEnabled);
+  const setSignalBubbleEnabled = useThemeStore((s) => s.setSignalBubbleEnabled);
+  const { t } = useTranslation();
+  const insets = useSafeAreaInsets();
+
+  const {
+    credentials,
+    logout,
+    login,
+    sessionExpired: authSessionExpired,
+    setRelogging,
+    clearSessionExpired,
+    tryQuietSessionRestore,
+  } = useAuthStore();
+
+  const signalInfo = useModemStore((s) => s.signalInfo);
+  const networkInfo = useModemStore((s) => s.networkInfo);
+  const trafficStats = useModemStore((s) => s.trafficStats);
+  const modemStatus = useModemStore((s) => s.modemStatus);
+  const wanInfo = useModemStore((s) => s.wanInfo);
+  const mobileDataStatus = useModemStore((s) => s.mobileDataStatus);
+  const monthlySettings = useModemStore((s) => s.monthlySettings);
+
+  const durationUnits: DurationUnits = {
+    days: t('common.days'),
+    hours: t('common.hours'),
+    minutes: t('common.minutes'),
+    seconds: t('common.seconds'),
+  };
+
+  const [showBandModal, setShowBandModal] = useState(false);
+  const [showMonthlySettingsModal, setShowMonthlySettingsModal] = useState(false);
+  const [showSpeedTestModal, setShowSpeedTestModal] = useState(false);
+  const [showSignalPointingModal, setShowSignalPointingModal] = useState(false);
+
+  const homeAuth = useHomeAuth({
+    credentials,
+    logout,
+    login,
+    setRelogging,
+    clearSessionExpired,
+    tryQuietSessionRestore,
+    t,
+  });
+
+  const homeData = useHomeData({ t, showReloginWebView: homeAuth.showReloginWebView });
+
+  const homeActions = useHomeActions({
+    modemService: homeData.modemService,
+    t,
+    mobileDataStatus,
+    loadData: homeData.loadData,
+    loadMonthlySettings: homeData.loadMonthlySettings,
+    setLastClearedDate: homeData.setLastClearedDate,
+    setPreviousTotalTraffic: homeData.setPreviousTotalTraffic,
+  });
+
+  const hasValidData = !!(
+    (signalInfo?.rssi && signalInfo.rssi !== '') ||
+    (modemStatus?.connectionStatus && modemStatus.connectionStatus !== '')
+  );
+
+  return (
+    <AnimatedScreen>
+      <MeshGradientBackground>
+        <RefreshIndicator refreshing={homeData.isRefreshing} />
+
+        <ScrollView
+          style={[styles.container, { backgroundColor: 'transparent' }]}
+          contentContainerStyle={[
+            styles.content,
+            {
+              paddingTop: 8 + (Platform.OS === 'android' ? StatusBar.currentHeight || 24 : 0),
+              paddingBottom: 110 + (insets.bottom > 0 ? insets.bottom : 16),
+            },
+          ]}
+          refreshControl={
+            <RefreshControl
+              refreshing={homeData.isRefreshing}
+              onRefresh={homeData.handleRefresh}
+              tintColor="transparent"
+              colors={['transparent']}
+              progressBackgroundColor="transparent"
+              progressViewOffset={-1000}
+            />
+          }
+        >
+          {!signalInfo && homeData.isRefreshing && (
+            <>
+              <ConnectionStatusSkeleton />
+              <QuickActionsSkeleton />
+              <TrafficStatsSkeleton />
+            </>
+          )}
+
+          {signalInfo && (
+            <QuickActionsCard
+              t={t}
+              selectedBands={homeData.selectedBands}
+              wanIpAddress={wanInfo?.wanIPAddress}
+              isChangingIp={homeActions.isChangingIp}
+              isRunningCheck={homeActions.isRunningCheck}
+              deviceName={homeData.modemInfo?.deviceName}
+              onOpenBandModal={() => setShowBandModal(true)}
+              onChangeIp={homeActions.handleChangeIp}
+              onSignalPointing={() => setShowSignalPointingModal(true)}
+              onBtsLocator={() => router.push('/bts-locator')}
+              onQuickCheck={homeActions.handleOneClickCheck}
+              onSpeedtest={() => setShowSpeedTestModal(true)}
+              onOpenMonthlySettings={() => setShowMonthlySettingsModal(true)}
+              onToggleUsageStyle={() =>
+                setUsageCardStyle(usageCardStyle === 'split' ? 'compact' : 'split')
+              }
+              usageCardStyle={usageCardStyle}
+              onToggleSignalBubble={() => setSignalBubbleEnabled(!signalBubbleEnabled)}
+              onToggleTheme={() => setThemeMode(themeMode === 'dark' ? 'light' : 'dark')}
+              isSignalBubbleEnabled={signalBubbleEnabled}
+              isDarkTheme={isDark}
+              monthlySettings={monthlySettings}
+            />
+          )}
+
+          <ConnectionStatusCard
+            t={t}
+            signalInfo={signalInfo}
+            networkInfo={networkInfo}
+            modemStatus={modemStatus}
+            wanInfo={wanInfo}
+            trafficStats={trafficStats}
+            selectedBands={homeData.selectedBands}
+            lazy
+            loading={!hasValidData}
+            skeleton={<ConnectionStatusSkeleton />}
+          />
+
+
+          <SignalInfoCard
+            t={t}
+            signalInfo={signalInfo}
+            modemStatus={modemStatus}
+            lazy
+            loading={!hasValidData}
+            skeleton={<SignalInfoSkeleton />}
+          />
+
+          {trafficStats && (
+            <TrafficStatsCard
+              t={t}
+              trafficStats={trafficStats}
+              monthlySettings={monthlySettings}
+              usageCardStyle={usageCardStyle}
+              durationUnits={durationUnits}
+              lastClearedDate={homeData.lastClearedDate}
+              isClearingHistory={homeActions.isClearingHistory}
+              onClearHistory={homeActions.handleClearHistory}
+            />
+          )}
+
+
+          <WebViewLogin
+            modemIp={credentials?.modemIp || '192.168.8.1'}
+            username={credentials?.username || 'admin'}
+            password={credentials?.password || ''}
+            visible={homeAuth.showReloginWebView}
+            hidden={true}
+            onClose={() => {
+              homeAuth.setShowReloginWebView(false);
+              if (authSessionExpired) {
+                ToastHelper.error(t('alerts.sessionExpired'));
+              }
+            }}
+            onLoginSuccess={homeAuth.handleReloginSuccess}
+            onTimeout={async () => {
+              homeAuth.setShowReloginWebView(false);
+              useAuthStore.getState().requestRelogin();
+              await logout();
+              router.replace('/login');
+            }}
+          />
+
+          <BandSelectionModal
+            visible={showBandModal}
+            onClose={() => setShowBandModal(false)}
+            modemService={homeData.modemService}
+            onSaved={() => {
+              if (homeData.modemService) homeData.loadBands(homeData.modemService);
+            }}
+          />
+
+          <MonthlySettingsModal
+            visible={showMonthlySettingsModal}
+            onClose={() => setShowMonthlySettingsModal(false)}
+            onSave={homeActions.handleSaveMonthlySettings}
+            initialSettings={monthlySettings || undefined}
+          />
+
+          <DiagnosisResultModal
+            visible={homeActions.showDiagnosisModal}
+            onClose={() => homeActions.setShowDiagnosisModal(false)}
+            title={homeActions.diagnosisTitle}
+            results={homeActions.diagnosisResults}
+            summary={homeActions.diagnosisSummary}
+          />
+
+          <SpeedTestModal
+            visible={showSpeedTestModal}
+            onClose={() => setShowSpeedTestModal(false)}
+          />
+
+          <SignalPointingModal
+            visible={showSignalPointingModal}
+            onClose={() => setShowSignalPointingModal(false)}
+          />
+
+          <NoSignalModal
+            visible={!hasValidData}
+            onRetry={homeAuth.handleRetrySilent}
+            isRetrying={homeAuth.isRetryingSilent}
+          />
+        </ScrollView>
+      </MeshGradientBackground>
+    </AnimatedScreen>
+  );
+}
