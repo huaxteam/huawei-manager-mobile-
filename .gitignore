@@ -1,0 +1,59 @@
+# Learn more https://docs.github.com/en/get-started/getting-started-with-git/ignoring-files
+
+# dependencies
+node_modules/
+
+# others
+notes.txt
+graphify-out/
+reports/
+upstream-api.md
+API.md
+
+# Expo
+.expo/
+dist/
+web-build/
+expo-env.d.ts
+
+# Native
+.kotlin/
+*.orig.*
+*.jks
+*.p8
+*.p12
+*.key
+*.mobileprovision
+
+# Metro
+.metro-health-check*
+
+# debug
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+
+# macOS
+.DS_Store
+*.pem
+
+# local env files
+.env
+.env*.local
+
+# typescript
+*.tsbuildinfo
+
+# generated native folders
+/ios
+/android
+
+# Firebase credentials (sensitive)
+google-services.json
+hm-mobile-1a0d0-firebase-adminsdk-fbsvc-cf2e9c0f03.json
+GoogleService-Info.plist
+
+# Bruno 
+bruno-huawei-lte-api/
+
+
