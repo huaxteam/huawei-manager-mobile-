@@ -1,0 +1,229 @@
+import { useState, useRef, useEffect } from 'react';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import { ModemService } from '@/services/modem.service';
+import { ThemedAlertHelper, ToastHelper } from '@/components';
+
+interface UseHomeActionsProps {
+  modemService: ModemService | null;
+  t: (key: string) => string;
+  mobileDataStatus: any;
+  loadData: (service: ModemService) => Promise<void>;
+  loadMonthlySettings: (service: ModemService) => Promise<void>;
+  setLastClearedDate: (date: string) => void;
+  setPreviousTotalTraffic: (traffic: number) => void;
+}
+
+export function useHomeActions({
+  modemService,
+  t,
+  mobileDataStatus,
+  loadData,
+  loadMonthlySettings,
+  setLastClearedDate,
+  setPreviousTotalTraffic,
+}: UseHomeActionsProps) {
+  const [isChangingIp, setIsChangingIp] = useState(false);
+  const [isRunningDiagnosis, setIsRunningDiagnosis] = useState(false);
+  const [isRunningCheck, setIsRunningCheck] = useState(false);
+  const [isClearingHistory, setIsClearingHistory] = useState(false);
+
+  const [showDiagnosisModal, setShowDiagnosisModal] = useState(false);
+  const [diagnosisTitle, setDiagnosisTitle] = useState('');
+  const [diagnosisResults, setDiagnosisResults] = useState<
+    { label: string; success: boolean; value?: string }[]
+  >([]);
+  const [diagnosisSummary, setDiagnosisSummary] = useState('');
+
+  const timersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
+
+  useEffect(() => {
+    const timers = timersRef.current;
+    return () => {
+      timers.forEach((t) => clearTimeout(t));
+      timersRef.current = [];
+    };
+  }, []);
+
+  const scheduleTimer = (fn: () => void, ms: number) => {
+    const id = setTimeout(() => {
+      timersRef.current = timersRef.current.filter((t) => t !== id);
+      fn();
+    }, ms);
+    timersRef.current.push(id);
+  };
+
+  const handleChangeIp = async () => {
+    if (!modemService || isChangingIp) return;
+
+    ThemedAlertHelper.alert(t('alerts.changeIpTitle'), t('alerts.changeIpMessage'), [
+      { text: t('common.cancel'), style: 'cancel' },
+      {
+        text: t('common.continue'),
+        onPress: () => {
+          ToastHelper.info(t('alerts.ipChangeStartedMessage'));
+
+          (async () => {
+              setIsChangingIp(true);
+
+              modemService.triggerPlmnScan().catch(() => {});
+
+              scheduleTimer(() => {
+                setIsChangingIp(false);
+              }, 10000);
+
+              scheduleTimer(() => {
+                if (modemService) {
+                  loadData(modemService);
+                }
+              }, 45000);
+          })();
+
+        },
+      },
+    ]);
+  };
+
+  const handleDiagnosis = async () => {
+    if (!modemService || isRunningDiagnosis) return;
+
+    if (!mobileDataStatus?.isEnabled) {
+      ToastHelper.error(t('alerts.mobileDataRequired'));
+      return;
+    }
+
+    setIsRunningDiagnosis(true);
+    try {
+      let result = await modemService.diagnosisPing('google.com', 5000);
+
+      if (!result.success) {
+        result = await modemService.diagnosisPing('1.1.1.1', 4000);
+      }
+
+      setDiagnosisTitle(t('home.diagnosisResult'));
+      setDiagnosisResults([{ label: `Ping ${result.host}`, success: result.success }]);
+      setDiagnosisSummary(
+        result.success
+          ? t('home.connectionOk') || 'Connection is working!'
+          : t('home.connectionFailed') || 'Could not reach server'
+      );
+      setShowDiagnosisModal(true);
+    } catch (error: any) {
+      console.error('Error running diagnosis ping:', error);
+      if (error?.message?.includes('Network Error') || error?.code === 'ERR_NETWORK') {
+        ToastHelper.error(t('alerts.networkError'));
+      } else {
+        ToastHelper.error(t('alerts.diagnosisFailed'));
+      }
+    } finally {
+      setIsRunningDiagnosis(false);
+    }
+  };
+
+  const handleOneClickCheck = async () => {
+    if (!modemService || isRunningCheck) return;
+
+    if (!mobileDataStatus?.isEnabled) {
+      ToastHelper.error(t('alerts.mobileDataRequired'));
+      return;
+    }
+
+    setIsRunningCheck(true);
+    try {
+      const result = await modemService.oneClickCheck();
+
+      setDiagnosisTitle(t('home.oneClickCheckResult'));
+      setDiagnosisResults([
+        { label: t('home.internetConnection'), success: result.internetConnection },
+        { label: t('home.dnsResolution'), success: result.dnsResolution },
+        {
+          label: t('home.status'),
+          success: result.networkStatus === 'Connected',
+          value: result.networkStatus,
+        },
+        { label: t('home.signalStrength'), success: true, value: result.signalStrength },
+      ]);
+      setDiagnosisSummary(t(`home.${result.summaryKey}`));
+      setShowDiagnosisModal(true);
+    } catch (error: any) {
+      console.error('Error running one click check:', error);
+      if (error?.message?.includes('Network Error') || error?.code === 'ERR_NETWORK') {
+        ToastHelper.error(t('alerts.networkError'));
+      } else {
+        ToastHelper.error(t('alerts.checkFailed'));
+      }
+    } finally {
+      setIsRunningCheck(false);
+    }
+  };
+
+  const handleClearHistory = () => {
+    ThemedAlertHelper.alert(t('home.clearHistory'), t('home.clearHistoryConfirm'), [
+      { text: t('common.cancel'), style: 'cancel' },
+      {
+        text: t('common.confirm'),
+        style: 'destructive',
+        onPress: async () => {
+          if (!modemService) {
+            ToastHelper.warning(t('notifications.clearHistoryReminderNeedLogin'));
+            return;
+          }
+          setIsClearingHistory(true);
+          try {
+            const success = await modemService.clearTrafficHistory();
+            if (success) {
+              const now = new Date().toISOString();
+              await AsyncStorage.setItem('lastClearedTrafficDate', now);
+              setLastClearedDate(now);
+              setPreviousTotalTraffic(0);
+              await AsyncStorage.setItem('previousTotalTraffic', '0');
+              loadData(modemService);
+              ToastHelper.success(t('home.historyClearedSuccess'));
+            } else {
+              ToastHelper.error(t('home.clearHistoryFailed'));
+            }
+          } catch {
+            ToastHelper.error(t('home.clearHistoryFailed'));
+          } finally {
+            setIsClearingHistory(false);
+          }
+        },
+      },
+    ]);
+  };
+
+  const handleSaveMonthlySettings = async (settings: {
+    enabled: boolean;
+    startDay: number;
+    dataLimit: number;
+    dataLimitUnit: 'MB' | 'GB';
+    monthThreshold: number;
+  }) => {
+    if (!modemService) return;
+
+    try {
+      await modemService.setMonthlyDataSettings(settings);
+      ToastHelper.success(t('home.monthlySettingsSaved'));
+      loadMonthlySettings(modemService);
+    } catch (error) {
+      ToastHelper.error(t('home.failedSaveMonthlySettings'));
+      throw error;
+    }
+  };
+
+  return {
+    isChangingIp,
+    isRunningDiagnosis,
+    isRunningCheck,
+    isClearingHistory,
+    showDiagnosisModal,
+    setShowDiagnosisModal,
+    diagnosisTitle,
+    diagnosisResults,
+    diagnosisSummary,
+    handleChangeIp,
+    handleDiagnosis,
+    handleOneClickCheck,
+    handleClearHistory,
+    handleSaveMonthlySettings,
+  };
+}
