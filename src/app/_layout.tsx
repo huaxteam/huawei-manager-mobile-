@@ -1,0 +1,451 @@
+import { Stack, useRouter, useSegments } from 'expo-router';
+import { useEffect, useState, useRef, useCallback } from 'react';
+import { AppState, Platform } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
+import type { AppStateStatus } from 'react-native';
+import { GestureHandlerRootView } from 'react-native-gesture-handler';
+import Constants from 'expo-constants';
+import * as SplashScreen from 'expo-splash-screen';
+import { useAuthStore } from '@/stores/auth.store';
+import { useThemeStore } from '@/stores/theme.store';
+import { useTheme } from '@/theme';
+import { GlobalOverlays, UpdateAvailableHelper, setAlertListener, AnimatedSplashScreen, ChangelogHelper, setToastListener, showNextFromQueue, ToastHelper, AlertState, ToastConfig } from '@/components';
+import { useTranslation } from '@/i18n';
+import { useNotificationRouting } from '@/hooks/useNotificationRouting';
+import { startRealtimeWidgetUpdates, stopRealtimeWidgetUpdates } from '@/widget';
+import { isSessionLikelyValid } from '@/utils/storage';
+import { requestNotificationPermissions, getNotificationSettings, syncClearHistoryReminder } from '@/services/notification.service';
+import * as NavigationBar from 'expo-navigation-bar';
+import { useFonts, Doto_700Bold } from '@expo-google-fonts/doto';
+import { KeyboardProvider } from 'react-native-keyboard-controller';
+import { useModemStore } from '@/stores/modem.store';
+import { useDebugStore } from '@/stores/debug.store';
+import { installConsoleInterceptor, uninstallConsoleInterceptor } from '@/utils/debug-logger';
+import { formatBytes } from '@/utils/formatters';
+
+SplashScreen.preventAutoHideAsync();
+
+const compareVersions = (v1: string, v2: string): number => {
+    const parts1 = v1.split('.').map(Number);
+    const parts2 = v2.split('.').map(Number);
+
+    for (let i = 0; i < Math.max(parts1.length, parts2.length); i++) {
+        const p1 = parts1[i] || 0;
+        const p2 = parts2[i] || 0;
+        if (p1 > p2) return 1;
+        if (p1 < p2) return -1;
+    }
+    return 0;
+};
+
+export default function RootLayout() {
+    const [fontsLoaded] = useFonts({
+        Doto_700Bold,
+    });
+    const [, setAppIsReady] = useState(false);
+
+    const { colors, isDark } = useTheme();
+    const {
+        isAuthenticated,
+        loadCredentials,
+        autoLogin,
+        startSessionKeepAlive,
+        stopSessionKeepAlive
+    } = useAuthStore();
+    const { initializeLanguage, signalBubbleEnabled } = useThemeStore();
+    const { t } = useTranslation();
+    const segments = useSegments();
+    const router = useRouter();
+
+    const appStateRef = useRef<AppStateStatus>(AppState.currentState);
+    const backgroundTimeRef = useRef<number>(0);
+    const [, setIsRestoringSession] = useState(false);
+    const [authReady, setAuthReady] = useState(false);
+
+    const onLayoutRootView = useCallback(async () => {
+        if (fontsLoaded) {
+            await SplashScreen.hideAsync();
+            setAppIsReady(true);
+        }
+    }, [fontsLoaded]);
+
+    useEffect(() => {
+        if (fontsLoaded) {
+            onLayoutRootView();
+        }
+    }, [fontsLoaded, onLayoutRootView]);
+
+    useEffect(() => {
+        if (Platform.OS === 'android') {
+            const configureNavBar = async () => {
+                try {
+                    await NavigationBar.setButtonStyleAsync(isDark ? 'light' : 'dark');
+                } catch (e) {
+                    console.warn('Failed to configure navigation bar:', e);
+                }
+            };
+            configureNavBar();
+        }
+    }, [isDark]);
+
+    const [alertState, setAlertState] = useState<AlertState>({
+        visible: false,
+        title: '',
+        message: '',
+        buttons: [],
+    });
+
+    const [toastConfig, setToastConfig] = useState<ToastConfig | null>(null);
+
+    const checkForUpdates = async () => {
+        try {
+            const notifSettings = await getNotificationSettings();
+            const checkPreRelease = notifSettings.preReleaseUpdateEnabled;
+            const currentVersion = Constants.expoConfig?.version || '';
+
+            if (checkPreRelease) {
+                const response = await fetch(
+                    'https://api.github.com/repos/alrescha79-cmd/huawei-manager-mobile/releases'
+                );
+                if (!response.ok) return;
+
+                const releases = await response.json();
+                const stableRelease = releases.find((r: any) => !r.prerelease && !r.draft);
+                const preRelease = releases.find((r: any) => r.prerelease && !r.draft);
+
+                const extractVersion = (tag: string) => tag?.replace(/^v/, '') || '';
+
+                let bestVersion = '';
+                let bestIsPreRelease = false;
+
+                if (stableRelease) {
+                    bestVersion = extractVersion(stableRelease.tag_name);
+                }
+
+                if (preRelease) {
+                    const preVersion = extractVersion(preRelease.tag_name);
+                    if (preVersion && compareVersions(preVersion, currentVersion) > 0) {
+                        if (!bestVersion || compareVersions(preVersion, bestVersion) > 0) {
+                            bestVersion = preVersion;
+                            bestIsPreRelease = true;
+                        }
+                    }
+                }
+
+                if (bestVersion && compareVersions(bestVersion, currentVersion) > 0) {
+                    setTimeout(() => {
+                        UpdateAvailableHelper.show(bestVersion, bestIsPreRelease);
+                    }, 3500);
+                }
+            } else {
+                const response = await fetch(
+                    'https://api.github.com/repos/alrescha79-cmd/huawei-manager-mobile/releases/latest'
+                );
+                if (!response.ok) return;
+
+                const data = await response.json();
+                const latestVersion = data.tag_name?.replace(/^v/, '') || '';
+
+                if (compareVersions(latestVersion, currentVersion) > 0) {
+                    setTimeout(() => {
+                        UpdateAvailableHelper.show(latestVersion);
+                    }, 3500);
+                }
+            }
+        } catch (error) {
+            console.error('Error checking for updates:', error);
+        }
+    };
+
+    const CHANGELOG_SHOWN_VERSION_KEY = 'changelog_shown_version';
+
+    const checkAndShowChangelog = async () => {
+        try {
+            // Only show changelog after user is authenticated — never on login page
+            if (!useAuthStore.getState().isAuthenticated) return;
+
+            const currentVersion = Constants.expoConfig?.version || '';
+            const shownVersion = await AsyncStorage.getItem(CHANGELOG_SHOWN_VERSION_KEY);
+
+            if (shownVersion !== currentVersion) {
+                setTimeout(() => {
+                    ChangelogHelper.show();
+                    AsyncStorage.setItem(CHANGELOG_SHOWN_VERSION_KEY, currentVersion);
+                }, 3000);
+            }
+        } catch (error) {
+            console.error('Error checking for changelog:', error);
+        }
+    };
+
+    const deferredStartup = () => {
+        setTimeout(() => {
+            checkForUpdates();
+            requestNotificationPermissions();
+            checkAndShowChangelog();
+            syncClearHistoryReminder({
+                title: t('notifications.clearHistoryReminderTitle'),
+                body: t('notifications.clearHistoryReminderBody'),
+            });
+        }, 3000);
+    };
+
+    useEffect(() => {
+        const initializeApp = async () => {
+            initializeLanguage();
+
+            await loadCredentials();
+            const credentials = useAuthStore.getState().credentials;
+
+            if (credentials) {
+                // Auto-migrate legacy credentials to multi-profile store on app update
+                try {
+                    const { useModemProfileStore } = await import('@/stores/modem-profile.store');
+                    await useModemProfileStore.getState().ensureProfile({
+                        modemIp: credentials.modemIp,
+                        username: credentials.username,
+                        password: credentials.password,
+                    });
+                } catch (err) {
+                    console.error('Failed to auto-migrate legacy profile:', err);
+                }
+
+                const result = await useAuthStore.getState().tryQuietSessionRestore();
+
+                if (!result.success) {
+                    if (result.error === 'unreachable') {
+                        // Modem not reachable - show alert and proceed to app
+                        setAlertState({
+                            visible: true,
+                            title: t('alerts.modemNotReachable'),
+                            message: t('alerts.modemNotReachableMessage'),
+                            buttons: [
+                                { text: t('common.ok'), style: 'default' }
+                            ]
+                        });
+                    } else {
+                        // Auth failed but modem is reachable - try autoLogin
+                        await autoLogin();
+                    }
+                }
+                deferredStartup();
+            } else {
+                deferredStartup();
+            }
+            setAuthReady(true);
+        };
+        initializeApp();
+    }, []);
+
+    useNotificationRouting(authReady);
+
+    useEffect(() => {
+        const handleAppStateChange = async (nextAppState: AppStateStatus) => {
+            const previousState = appStateRef.current;
+            appStateRef.current = nextAppState;
+
+            if (previousState.match(/inactive|background/) && nextAppState === 'active') {
+                const { credentials, isAuthenticated } = useAuthStore.getState();
+
+                if (credentials && isAuthenticated) {
+                    setIsRestoringSession(true);
+                    try {
+                        const sessionValid = await isSessionLikelyValid();
+                        if (sessionValid) {
+                            startSessionKeepAlive();
+                        } else {
+                            await useAuthStore.getState().tryQuietSessionRestore();
+                        }
+                    } catch {
+                    } finally {
+                        setIsRestoringSession(false);
+                    }
+                }
+            }
+
+            if (nextAppState.match(/inactive|background/)) {
+                backgroundTimeRef.current = Date.now();
+                stopSessionKeepAlive();
+            }
+        };
+
+        const subscription = AppState.addEventListener('change', handleAppStateChange);
+
+        return () => {
+            subscription.remove();
+        };
+    }, [startSessionKeepAlive, stopSessionKeepAlive]);
+
+    useEffect(() => {
+        setAlertListener((config) => {
+            setAlertState(config);
+        });
+        setToastListener((config) => {
+            setToastConfig(config);
+        });
+        // queue trigger — called from onDismiss below
+    }, []);
+
+    // 95% usage warning — once per app open, fires when traffic data arrives
+    const usageWarningShownRef = useRef(false);
+    const trafficStats = useModemStore((s) => s.trafficStats);
+    const monthlySettings = useModemStore((s) => s.monthlySettings);
+    useEffect(() => {
+        if (!authReady || !isAuthenticated) return;
+        if (usageWarningShownRef.current) return;
+        if (!trafficStats || !monthlySettings?.enabled || !monthlySettings?.dataLimit) return;
+
+        const monthUsed = (trafficStats.monthDownload ?? 0) + (trafficStats.monthUpload ?? 0);
+        const limitBytes = monthlySettings.dataLimitUnit === 'GB'
+            ? monthlySettings.dataLimit * 1073741824
+            : monthlySettings.dataLimit * 1048576;
+        if (limitBytes <= 0) return;
+
+        const percent = (monthUsed / limitBytes) * 100;
+        if (percent > 95) {
+            usageWarningShownRef.current = true;
+            const remaining = Math.max(0, limitBytes - monthUsed);
+            setTimeout(() => {
+                ToastHelper.warning(
+                    t('notifications.quotaAlmostExhausted', { remaining: formatBytes(remaining) })
+                );
+            }, 2000);
+        }
+    }, [authReady, isAuthenticated, trafficStats, monthlySettings]);
+
+    useEffect(() => {
+        if (Platform.OS !== 'android') return;
+
+        let stopUpdates: (() => void) | null = null;
+
+        const handleAppStateChange = (nextAppState: AppStateStatus) => {
+            if (nextAppState === 'active') {
+                stopUpdates = startRealtimeWidgetUpdates();
+            } else {
+                if (stopUpdates) {
+                    stopUpdates();
+                    stopUpdates = null;
+                }
+                stopRealtimeWidgetUpdates();
+            }
+        };
+
+        stopUpdates = startRealtimeWidgetUpdates();
+
+        const subscription = AppState.addEventListener('change', handleAppStateChange);
+
+        return () => {
+            subscription.remove();
+            if (stopUpdates) {
+                stopUpdates();
+            }
+            stopRealtimeWidgetUpdates();
+        };
+    }, []);
+
+    const dismissAlert = () => {
+        setAlertState({ ...alertState, visible: false });
+    };
+
+    // Debug console capture wiring
+    const debugEnabled = useDebugStore((s) => s.debugEnabled);
+    const addConsoleLog = useDebugStore((s) => s.addConsoleLog);
+    useEffect(() => {
+        if (debugEnabled) {
+            installConsoleInterceptor(addConsoleLog);
+        } else {
+            uninstallConsoleInterceptor();
+        }
+        return () => {
+            uninstallConsoleInterceptor();
+        };
+    }, [debugEnabled, addConsoleLog]);
+
+    useEffect(() => {
+        if (!fontsLoaded || !authReady) return;
+
+        const inAuthGroup = segments[0] === '(tabs)';
+        const inWebview = segments[0] === 'webview';
+        const inBtsLocator = segments[0] === 'bts-locator';
+
+        console.log('[AuthGuard] segments:', segments.join('/'), '| isAuthenticated:', isAuthenticated);
+
+        if (!isAuthenticated && inAuthGroup) {
+            router.replace('/login');
+        } else if (isAuthenticated && !inAuthGroup && !inWebview && !inBtsLocator) {
+            router.replace('/(tabs)/home');
+        }
+    }, [isAuthenticated, segments, fontsLoaded, authReady]);
+
+    if (!fontsLoaded || !authReady) {
+        return <AnimatedSplashScreen isLoading={true} />;
+    }
+
+    return (
+        <GestureHandlerRootView style={{ flex: 1, backgroundColor: colors.background }}>
+            <KeyboardProvider>
+                <Stack
+                    screenOptions={{
+                        headerShown: false,
+                        headerStyle: {
+                            backgroundColor: colors.background,
+                        },
+                        headerTintColor: colors.text,
+                        headerShadowVisible: false,
+                        contentStyle: { backgroundColor: colors.background },
+                        animation: 'fade',
+                        animationDuration: 200,
+                    }}
+                >
+                    <Stack.Screen
+                        name="index"
+                        options={{
+                            headerShown: false,
+                        }}
+                    />
+                    <Stack.Screen
+                        name="login"
+                        options={{
+                            headerShown: false,
+                        }}
+                    />
+                    <Stack.Screen
+                        name="(tabs)"
+                        options={{
+                            headerShown: false,
+                        }}
+                    />
+                    <Stack.Screen
+                        name="webview"
+                        options={{
+                            headerShown: false,
+                            presentation: 'modal',
+                        }}
+                    />
+                    <Stack.Screen
+                        name="bts-locator"
+                        options={{
+                            headerShown: false,
+                            animation: 'slide_from_right',
+                        }}
+                    />
+                </Stack>
+
+                <GlobalOverlays
+                    alert={alertState}
+                    toast={toastConfig}
+                    showSignalBubble={isAuthenticated && signalBubbleEnabled}
+                    onAlertDismiss={dismissAlert}
+                    onToastDismiss={() => {
+                        setToastConfig(null);
+                        showNextFromQueue();
+                    }}
+                    onUpdateDownload={() => {
+                        router.navigate('/settings');
+                        router.push('/settings/update?autoDownload=true');
+                    }}
+                />
+            </KeyboardProvider>
+        </GestureHandlerRootView>
+    );
+}
